@@ -13,12 +13,25 @@ La aplicación requiere un proyecto Supabase y las variables de entorno indicada
 
 ## Supabase y Vercel
 
-1. Crea un proyecto de Supabase.
-2. Ejecuta [`supabase/schema.sql`](./supabase/schema.sql) en el SQL Editor del proyecto.
-3. Copia `.env.example` a `.env.local` y define `VITE_SUPABASE_URL` y `VITE_SUPABASE_ANON_KEY` con los datos del proyecto.
-4. Ejecuta `npm run build` para validar, y publica el proyecto en Vercel. Añade las mismas variables como Environment Variables en Vercel.
+El esquema de la base de datos se mantiene mediante migraciones versionadas en [`supabase/migrations/`](./supabase/migrations/). No ejecutes una migración manualmente en producción y luego la vuelvas a aplicar con la CLI.
 
-Si el proyecto ya tenía aplicada una versión anterior del esquema, ejecuta [`supabase/add_observations.sql`](./supabase/add_observations.sql) en SQL Editor para agregar la columna y las funciones de guardado de observaciones.
+Para un proyecto Supabase nuevo:
+
+1. Crea el proyecto e instala/configura la [Supabase CLI](https://supabase.com/docs/guides/cli).
+2. Inicializa la configuración local con `supabase init` si aún no existe `supabase/config.toml`.
+3. Vincula el proyecto con `supabase link --project-ref <project-ref>`.
+4. Ejecuta `supabase db push` para aplicar las migraciones.
+5. Copia `.env.example` a `.env.local` y define `VITE_SUPABASE_URL` y `VITE_SUPABASE_ANON_KEY`.
+6. Ejecuta `npm run build` para validar y publica en Vercel. Añade las mismas variables como Environment Variables en Vercel.
+
+La migración inicial representa el esquema actual. Si tu proyecto existente se creó ejecutando `schema.sql` y luego `add_observations.sql` desde SQL Editor, no vuelvas a ejecutar esa migración sobre la base con datos. Después de vincular el proyecto con la CLI, registra la migración como ya aplicada y verifica que no queden migraciones pendientes:
+
+```sh
+supabase migration repair --status applied 20261211162300
+supabase db push
+```
+
+`migration repair` solo sincroniza el historial de migraciones; no modifica tablas ni datos. Úsalo únicamente si confirmaste que el esquema remoto ya corresponde a la migración inicial. En adelante, crea cada cambio con `supabase migration new <descripcion>` y aplica los cambios con `supabase db push`.
 
 Cuando ambas variables están definidas, Supabase se usa como almacenamiento compartido. El registro del documento y la asignación de caras se hacen en una función PostgreSQL transaccional: bloquea el lote mientras reserva cada cara y guarda la asignación. Así, dos solicitudes simultáneas no pueden recibir la misma cara. Las caras se consumen alternando **cara** y **vuelta**; una escritura de cinco caras usa cara/vuelta de la primera hoja, cara/vuelta de la segunda y cara de la tercera. La siguiente escritura continúa en la vuelta de esa tercera hoja, dentro del inventario de su tipo.
 
@@ -34,4 +47,4 @@ Para borrar todos los datos de la aplicación, ejecuta [`supabase/demo_cleanup.s
 
 ## Aviso de privacidad
 
-Esta versión no incluye autenticación. La configuración de políticas de `schema.sql` permite acceso público anónimo para poder demostrar el flujo entre dispositivos. **No almacenes datos personales, notariales o de clientes reales en esta configuración.** Antes de producción, añade autenticación y políticas Row Level Security restringidas a usuarios autorizados, y cambia la función de asignación para exigir una sesión autenticada.
+Esta versión no incluye autenticación. La migración inicial configura políticas que permiten acceso público anónimo para demostrar el flujo entre dispositivos. **No almacenes datos personales, notariales o de clientes reales en esta configuración.** Antes de producción, añade autenticación y políticas Row Level Security restringidas a usuarios autorizados, y cambia la función de asignación para exigir una sesión autenticada.
