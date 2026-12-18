@@ -7,7 +7,8 @@ declare
   v_tv_id uuid;
 begin
   if exists (select 1 from public.paper_batches)
-     or exists (select 1 from public.notarial_documents) then
+     or exists (select 1 from public.notarial_documents)
+     or exists (select 1 from public.notarial_number_counters) then
     raise notice 'La base ya contiene datos. No se agregaron ejemplos.';
     return;
   end if;
@@ -28,9 +29,22 @@ begin
     ('B-DEMO-NC', 6151351, 6151400, 31001, 31050, 6, 'NC', 'NC', 'EQUIPO DEMO', '2026-12-01'),
     ('B-DEMO-TV', 6151401, 6151450, 2401, 2450, 6, 'TV', 'TV', 'EQUIPO DEMO', '2026-12-01');
 
-  v_ep_id := public.register_notarial_document(
-    'EP', '0001', 'MIN-DEMO-01', 'Compraventa',
-    'María Ejemplo y Juan Ejemplo', 'ABOGADO DEMO', '900 000 001', 5
+  insert into public.notarial_number_counters (
+    id,
+    last_document_number,
+    last_minute_number
+  ) values (1, 0, 0);
+
+  v_ep_id := public.register_ep_document_with_numbering(
+    true,
+    null,
+    'Compraventa',
+    'María Ejemplo y Juan Ejemplo',
+    '',
+    'ABOGADO DEMO',
+    '900 000 001',
+    5,
+    'ENVIADO'
   );
   perform public.complete_notarial_document(
     v_ep_id, 'SOL-DEMO-001', 'En trámite', 'IRPE-DEMO-001', 5

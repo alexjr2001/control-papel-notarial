@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
 import {
   ArrowRight,
   Check,
@@ -8,8 +8,8 @@ import {
   FileCheck2,
   FileText,
   Filter,
+  LogOut,
   Menu,
-  MoreHorizontal,
   Plus,
   Search,
   ShieldAlert,
@@ -17,21 +17,27 @@ import {
   X,
 } from 'lucide-react'
 import {
-  batchCapacity,
   documentStatuses,
   documentTypeNames,
   formatPaperFace,
   formatPrivateNumber,
-  remainingFaces,
+  legacyDocumentStatuses,
+  previewPaperFaces,
+  summarizeInventory,
   type CompletionDetails,
   type DocumentStatus,
   type DocumentType,
+  type HistoricalRecord,
+  type HistoricalSection,
   type NewDocument,
+  type NotarialAct,
   type NotarialDocument,
   type PaperBatch,
   type PaperFace,
 } from './domain'
 import { data } from './data'
+import { HistoricalTable } from './HistoricalTable'
+import type { Session } from '@supabase/supabase-js'
 import './App.css'
 
 type ViewName = 'documents' | 'inventory'
@@ -41,7 +47,10 @@ const emptyDocument: NewDocument = {
   documentType: 'EP',
   documentNumber: '',
   minuteNumber: '',
+  hasMinute: null,
+  status: 'ENVIADO',
   act: '',
+  actCode: '',
   buyer: '',
   observations: '',
   responsible: '',
@@ -51,7 +60,7 @@ const emptyDocument: NewDocument = {
 
 const emptyCompletion: CompletionDetails = {
   requestNumber: '',
-  status: 'En trámite',
+  status: 'ENVIADO',
   irpeTicket: '',
   observations: '',
   requestedFaces: 1,
@@ -64,7 +73,6 @@ const emptyBatch = {
   privateStart: '',
   privateEnd: '',
   documentType: 'EP' as DocumentType,
-  detail: '',
   responsible: '',
   receivedOn: new Date().toISOString().slice(0, 10),
 }
@@ -104,27 +112,6 @@ function collegeFolioLabel(face: PaperFace | undefined): string {
   return `${face.collegeNumber} ${face.side.toLowerCase()}`
 }
 
-function summarizeInventory(batches: PaperBatch[]) {
-  const totalFaces = batches.reduce((sum, batch) => sum + batchCapacity(batch), 0)
-  const allocatedFaces = batches.reduce((sum, batch) => sum + batch.allocatedFaces, 0)
-  const availableFaces = batches.reduce(
-    (sum, batch) => sum + remainingFaces(batch),
-    0,
-  )
-  const availableSheets = batches.reduce(
-    (sum, batch) => sum + Math.ceil(remainingFaces(batch) / 2),
-    0,
-  )
-  return {
-    allocatedFaces,
-    availableFaces,
-    availableSheets,
-    usedPercent: totalFaces
-      ? Math.min(100, Math.max(0, (allocatedFaces / totalFaces) * 100))
-      : 0,
-  }
-}
-
 function StockWarnings({ batches }: { batches: PaperBatch[] }) {
   if (!batches.length) return null
 
@@ -160,48 +147,137 @@ function statusClass(status: DocumentStatus): string {
   return status.toLowerCase().replaceAll(' ', '-')
 }
 
-function previewPaperFaces(
-  batches: PaperBatch[],
-  documentType: DocumentType,
-  count: number,
-): { faces: PaperFace[]; missingFaces: number } {
-  let missingFaces = Math.max(0, count)
-  const faces: PaperFace[] = []
-  const eligibleBatches = batches
-    .filter((batch) => batch.documentType === documentType)
-    .sort(
-      (a, b) =>
-        a.receivedOn.localeCompare(b.receivedOn) ||
-        a.createdAt.localeCompare(b.createdAt) ||
-        a.id.localeCompare(b.id),
-    )
+function normalizeActSearch(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase('es')
+}
 
-  for (const batch of eligibleBatches) {
-    let faceIndex = batch.allocatedFaces
-    while (faceIndex < batchCapacity(batch) && missingFaces > 0) {
-      const order = faces.length + 1
-      faces.push({
-        id: `preview-${order}`,
-        documentId: 'preview',
-        batchId: batch.id,
-        order,
-        collegeNumber: batch.collegeStart + Math.floor(faceIndex / 2),
-        privateNumber: batch.privateStart + Math.floor(faceIndex / 2),
-        privateWidth: batch.privateWidth,
-        side: faceIndex % 2 === 0 ? 'Cara' : 'Vuelta',
-      })
-      faceIndex += 1
-      missingFaces -= 1
+function ActPicker({
+  value,
+  code,
+  acts,
+  onChange,
+}: {
+  value: string
+  code: string
+  acts: NotarialAct[]
+  onChange: (act: string, actCode: string) => void
+}) {
+  const [query, setQuery] = useState(value)
+  const [open, setOpen] = useState(false)
+  const filteredActs = useMemo(() => {
+    const needle = normalizeActSearch(query.trim())
+    return acts
+      .filter(
+        (act) =>
+          !needle ||
+          normalizeActSearch(`${act.code} ${act.name}`).includes(needle),
+      )
+      .slice(0, 12)
+  }, [acts, query])
+
+  function updateQuery(nextQuery: string) {
+    setQuery(nextQuery)
+    const exactMatch = acts.find(
+      (act) =>
+        normalizeActSearch(act.name) === normalizeActSearch(nextQuery.trim()) ||
+        normalizeActSearch(act.code) === normalizeActSearch(nextQuery.trim()),
+    )
+    if (exactMatch) {
+      setQuery(exactMatch.name)
+      onChange(exactMatch.name, exactMatch.code)
+      setOpen(false)
+      return
     }
-    if (missingFaces === 0) break
+    onChange(nextQuery, '')
+    setOpen(true)
   }
-  return { faces, missingFaces }
+
+  function chooseAct(act: NotarialAct) {
+    setQuery(act.name)
+    onChange(act.name, act.code)
+    setOpen(false)
+  }
+
+  return (
+    <div
+      className="act-picker"
+      onBlur={(event) => {
+        if (
+          !(event.relatedTarget instanceof Node) ||
+          !event.currentTarget.contains(event.relatedTarget)
+        ) {
+          setOpen(false)
+        }
+      }}
+    >
+      <input
+        id="act"
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={open}
+        aria-controls="notarial-act-options"
+        value={query}
+        onFocus={() => setOpen(true)}
+        onChange={(event) => updateQuery(event.currentTarget.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') setOpen(false)
+          if (event.key === 'Enter' && open && filteredActs.length) {
+            event.preventDefault()
+            chooseAct(filteredActs[0])
+          }
+        }}
+        placeholder="Buscar acto por nombre o código..."
+        autoComplete="off"
+        required
+      />
+      {code && <small className="field-note">Código asignado: {code}</small>}
+      {open && (
+        <div
+          id="notarial-act-options"
+          className="act-picker-options"
+          role="listbox"
+        >
+          {filteredActs.length ? (
+            filteredActs.map((act) => (
+              <button
+                type="button"
+                role="option"
+                aria-selected={code === act.code}
+                key={act.code}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => chooseAct(act)}
+              >
+                <span>{act.name}</span>
+                <strong>{act.code}</strong>
+              </button>
+            ))
+          ) : (
+            <div className="act-picker-empty">
+              No aparece en el catálogo. Puedes guardar el acto escrito manualmente.
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
 function App() {
   const [view, setView] = useState<ViewName>('documents')
+  const [session, setSession] = useState<Session | null>(null)
+  const [authLoading, setAuthLoading] = useState(Boolean(data.isConfigured))
+  const [authBusy, setAuthBusy] = useState(false)
+  const [authError, setAuthError] = useState<string | null>(null)
   const [documents, setDocuments] = useState<NotarialDocument[]>([])
   const [batches, setBatches] = useState<PaperBatch[]>([])
+  const [notarialActs, setNotarialActs] = useState<NotarialAct[]>([])
+  const [historicalDocuments, setHistoricalDocuments] = useState<HistoricalRecord[]>([])
+  const [historicalPaper, setHistoricalPaper] = useState<HistoricalRecord[]>([])
+  const [importingHistory, setImportingHistory] = useState<HistoricalSection | null>(null)
+  const [exportingHistory, setExportingHistory] = useState<HistoricalSection | null>(null)
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<Notice | null>(null)
@@ -213,6 +289,8 @@ function App() {
   const [documentDraft, setDocumentDraft] = useState<NewDocument>(emptyDocument)
   const [confirmationDocument, setConfirmationDocument] =
     useState<NewDocument | null>(null)
+  const [registrationReceipt, setRegistrationReceipt] =
+    useState<NotarialDocument | null>(null)
   const [completionDocument, setCompletionDocument] =
     useState<NotarialDocument | null>(null)
   const [completionDraft, setCompletionDraft] =
@@ -222,15 +300,37 @@ function App() {
   const [detailDocument, setDetailDocument] =
     useState<NotarialDocument | null>(null)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const sessionUserId = session?.user.id
 
-  async function refresh() {
+  const refresh = useCallback(async (includeHistory = false) => {
     try {
-      const [nextDocuments, nextBatches] = await Promise.all([
-        data.listDocuments(),
-        data.listBatches(),
-      ])
-      setDocuments(nextDocuments)
-      setBatches(nextBatches)
+      if (includeHistory) {
+        const [
+          nextDocuments,
+          nextBatches,
+          nextNotarialActs,
+          nextHistoricalDocuments,
+          nextHistoricalPaper,
+        ] = await Promise.all([
+          data.listDocuments(),
+          data.listBatches(),
+          data.listNotarialActs(),
+          data.listHistoricalRecords('documents'),
+          data.listHistoricalRecords('paper'),
+        ])
+        setDocuments(nextDocuments)
+        setBatches(nextBatches)
+        setNotarialActs(nextNotarialActs)
+        setHistoricalDocuments(nextHistoricalDocuments)
+        setHistoricalPaper(nextHistoricalPaper)
+      } else {
+        const [nextDocuments, nextBatches] = await Promise.all([
+          data.listDocuments(),
+          data.listBatches(),
+        ])
+        setDocuments(nextDocuments)
+        setBatches(nextBatches)
+      }
     } catch (error) {
       setNotice({
         tone: 'error',
@@ -242,15 +342,73 @@ function App() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
+    if (!data.isConfigured) return
+
     let active = true
-    Promise.all([data.listDocuments(), data.listBatches()])
-      .then(([nextDocuments, nextBatches]) => {
+    const subscription = data.onAuthStateChange((nextSession) => {
+      if (!active) return
+      setSession(nextSession)
+      setAuthLoading(false)
+      if (nextSession) {
+        setAuthError(null)
+      } else {
+        setDocuments([])
+        setBatches([])
+        setNotarialActs([])
+        setHistoricalDocuments([])
+        setHistoricalPaper([])
+        setLoading(false)
+      }
+    })
+
+    void data
+      .getSession()
+      .then((currentSession) => {
+        if (active) {
+          setSession(currentSession)
+          setLoading(Boolean(currentSession))
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setAuthError(
+            error instanceof Error
+              ? error.message
+              : 'No se pudo verificar la sesión.',
+          )
+        }
+      })
+      .finally(() => {
+        if (active) setAuthLoading(false)
+      })
+
+    return () => {
+      active = false
+      subscription.unsubscribe()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!sessionUserId) return
+
+    let active = true
+    Promise.all([
+      data.listDocuments(),
+      data.listBatches(),
+      data.listNotarialActs(),
+      data.listHistoricalRecords('documents'),
+      data.listHistoricalRecords('paper'),
+    ])
+      .then(([nextDocuments, nextBatches, nextNotarialActs, nextHistoricalDocuments, nextHistoricalPaper]) => {
         if (!active) return
         setDocuments(nextDocuments)
         setBatches(nextBatches)
+        setNotarialActs(nextNotarialActs)
+        setHistoricalDocuments(nextHistoricalDocuments)
+        setHistoricalPaper(nextHistoricalPaper)
       })
       .catch((error: unknown) => {
         if (!active) return
@@ -268,7 +426,30 @@ function App() {
     return () => {
       active = false
     }
-  }, [])
+  }, [sessionUserId])
+
+  useEffect(() => {
+    if (!sessionUserId) return
+
+    let refreshTimer: number | null = null
+    const unsubscribe = data.onAllocationChange(
+      () => {
+        if (refreshTimer !== null) window.clearTimeout(refreshTimer)
+        refreshTimer = window.setTimeout(() => void refresh(), 150)
+      },
+      (error) => {
+        showNotice(
+          `No se pudieron actualizar en tiempo real las reservas: ${error.message}`,
+          'error',
+        )
+      },
+    )
+
+    return () => {
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer)
+      unsubscribe()
+    }
+  }, [sessionUserId, refresh])
 
   const filteredDocuments = useMemo(() => {
     const needle = search.trim().toLocaleLowerCase('es')
@@ -279,6 +460,7 @@ function App() {
           doc.documentNumber,
           doc.minuteNumber,
           doc.act,
+          doc.actCode,
           doc.buyer,
           doc.responsible,
           doc.requestNumber,
@@ -293,11 +475,11 @@ function App() {
   }, [documents, search, typeFilter, statusFilter])
 
   const totalDocuments = documents.length
-  const inProgressCount = documents.filter((doc) => doc.status === 'En trámite').length
-  const pendingCount = documents.filter((doc) => doc.status === 'Pendiente').length
-  const completedCount = documents.filter(
-    (doc) => doc.status === 'Finalizada',
-  ).length
+  const inProgressCount = documents.filter((doc) => doc.status === 'ENVIADO').length
+  const pendingCount = documents.filter((doc) => doc.status === 'OBSERVADO').length
+  const completedCount = documents.filter((doc) => doc.status === 'INSCRITO').length
+  const liquidatedCount = documents.filter((doc) => doc.status === 'LIQUIDADO').length
+  const struckCount = documents.filter((doc) => doc.status === 'TACHADO').length
   const completionPreview =
     completionDocument && !completionDocument.paperFaces.length
       ? previewPaperFaces(
@@ -326,6 +508,7 @@ function App() {
     setEditingDocument(null)
     setDocumentDraft(emptyDocument)
     setConfirmationDocument(null)
+    setRegistrationReceipt(null)
     setDocumentModal(true)
   }
 
@@ -339,7 +522,10 @@ function App() {
       documentType: doc.documentType,
       documentNumber: doc.documentNumber,
       minuteNumber: doc.minuteNumber,
+      hasMinute: doc.documentType === 'EP' ? Boolean(doc.minuteNumber) : false,
+      status: doc.status,
       act: doc.act,
+      actCode: doc.actCode,
       buyer: doc.buyer,
       observations: doc.observations,
       responsible: doc.responsible,
@@ -373,11 +559,7 @@ function App() {
         )
       } else {
         const created = await data.createDocument(confirmationDocument)
-        const firstFace = created.paperFaces[0]
-        const lastFace = created.paperFaces[created.paperFaces.length - 1]
-        showNotice(
-          `Documento registrado. Fojas: ${folioLabel(firstFace)} a ${folioLabel(lastFace)}.`,
-        )
+        setRegistrationReceipt(created)
       }
       setConfirmationDocument(null)
       await refresh()
@@ -396,7 +578,7 @@ function App() {
     setCompletionDocument(doc)
     setCompletionDraft({
       requestNumber: doc.requestNumber,
-      status: doc.requestedFaces === null ? 'En trámite' : doc.status,
+      status: doc.requestedFaces === null ? 'ENVIADO' : doc.status,
       irpeTicket: doc.irpeTicket,
       observations: doc.observations,
       requestedFaces: doc.requestedFaces ?? 1,
@@ -496,6 +678,77 @@ function App() {
     }
   }
 
+  async function signIn(email: string, password: string) {
+    setAuthBusy(true)
+    setAuthError(null)
+    setLoading(true)
+    try {
+      await data.signIn(email, password)
+    } catch (error) {
+      setLoading(false)
+      setAuthError(
+        error instanceof Error ? error.message : 'No se pudo iniciar sesión.',
+      )
+    } finally {
+      setAuthBusy(false)
+    }
+  }
+
+  async function signOut() {
+    try {
+      await data.signOut()
+    } catch (error) {
+      showNotice(
+        error instanceof Error ? error.message : 'No se pudo cerrar sesión.',
+        'error',
+      )
+    }
+  }
+
+  async function importHistory(file: File, section: HistoricalSection) {
+    setImportingHistory(section)
+    try {
+      const { parseHistoricalWorkbook } = await import('./historicalImport')
+      const records = await parseHistoricalWorkbook(file, section)
+      if (!records.length) {
+        throw new Error('El Excel no contiene filas con datos para importar.')
+      }
+      const count = await data.importHistoricalRecords(records)
+      showNotice(`Historial reemplazado con ${count.toLocaleString('es-PE')} filas.`)
+      await refresh(true)
+    } catch (error) {
+      showNotice(
+        error instanceof Error ? error.message : 'No se pudo importar el historial.',
+        'error',
+      )
+    } finally {
+      setImportingHistory(null)
+    }
+  }
+
+  async function exportHistory(section: HistoricalSection) {
+    setExportingHistory(section)
+    try {
+      const { exportHistoricalSection } = await import('./historicalExport')
+      const result = await exportHistoricalSection(
+        section,
+        section === 'documents' ? historicalDocuments : historicalPaper,
+        documents,
+        batches,
+      )
+      showNotice(
+        `Excel exportado: ${result.historyRows.toLocaleString('es-PE')} filas históricas y ${result.systemRows.toLocaleString('es-PE')} filas del sistema.`,
+      )
+    } catch (error) {
+      showNotice(
+        error instanceof Error ? error.message : 'No se pudo exportar el historial.',
+        'error',
+      )
+    } finally {
+      setExportingHistory(null)
+    }
+  }
+
   function navigate(nextView: ViewName) {
     setView(nextView)
     setMobileMenuOpen(false)
@@ -505,6 +758,32 @@ function App() {
     { id: 'documents' as const, label: 'Escrituras', icon: FileText },
     { id: 'inventory' as const, label: 'Papel notarial', icon: Stamp },
   ]
+
+  if (authLoading) {
+    return <AccessScreen message="Verificando sesión…" />
+  }
+
+  if (!data.isConfigured) {
+    return (
+      <SignInScreen
+        configured={false}
+        busy={false}
+        error={authError}
+        onSignIn={signIn}
+      />
+    )
+  }
+
+  if (!session) {
+    return (
+      <SignInScreen
+        configured
+        busy={authBusy}
+        error={authError}
+        onSignIn={signIn}
+      />
+    )
+  }
 
   return (
     <div className="app-shell">
@@ -549,12 +828,22 @@ function App() {
 
         <div className="sidebar-bottom">
           <div className="user-profile">
-            <div className="user-avatar">AM</div>
-            <div className="user-copy">
-              <strong>Administrador</strong>
-              <span>Equipo notarial</span>
+            <div className="user-avatar">
+              {(session.user.email?.[0] ?? 'U').toLocaleUpperCase('es')}
             </div>
-            <MoreHorizontal size={19} className="muted-icon" />
+            <div className="user-copy">
+              <strong>{session.user.email ?? 'Usuario autorizado'}</strong>
+              <span>Sesión autorizada</span>
+            </div>
+            <button
+              type="button"
+              className="icon-button sign-out-button"
+              aria-label="Cerrar sesión"
+              title="Cerrar sesión"
+              onClick={() => void signOut()}
+            >
+              <LogOut size={17} />
+            </button>
           </div>
         </div>
       </aside>
@@ -574,8 +863,10 @@ function App() {
           </div>
           <div className="topbar-actions">
             <div className="topbar-user">
-              <div className="user-avatar small-avatar">AM</div>
-              <ChevronDown size={15} className="muted-icon" />
+              <div className="user-avatar small-avatar">
+                {(session.user.email?.[0] ?? 'U').toLocaleUpperCase('es')}
+              </div>
+              <span className="topbar-email">{session.user.email}</span>
             </div>
           </div>
         </header>
@@ -588,6 +879,8 @@ function App() {
               inProgressCount={inProgressCount}
               pendingCount={pendingCount}
               completedCount={completedCount}
+              liquidatedCount={liquidatedCount}
+              struckCount={struckCount}
               search={search}
               typeFilter={typeFilter}
               statusFilter={statusFilter}
@@ -597,6 +890,12 @@ function App() {
               onStatusFilter={setStatusFilter}
               onNewDocument={startCreateDocument}
               onOpenDocument={setDetailDocument}
+              historyRecords={historicalDocuments}
+              historyLoading={loading}
+              historyImporting={importingHistory === 'documents'}
+              historyExporting={exportingHistory === 'documents'}
+              onImportHistory={importHistory}
+              onExportHistory={() => void exportHistory('documents')}
             />
           )}
           {view === 'inventory' && (
@@ -604,6 +903,11 @@ function App() {
               batches={batches}
               loading={loading}
               onAddBatch={() => setBatchModal(true)}
+              historyRecords={historicalPaper}
+              historyImporting={importingHistory === 'paper'}
+              historyExporting={exportingHistory === 'paper'}
+              onImportHistory={importHistory}
+              onExportHistory={() => void exportHistory('paper')}
             />
           )}
         </div>
@@ -637,12 +941,21 @@ function App() {
               <select
                 id="documentType"
                 value={documentDraft.documentType}
-                onChange={(event) =>
-                  setDocumentDraft({
-                    ...documentDraft,
-                    documentType: event.target.value as DocumentType,
+                disabled={Boolean(editingDocument)}
+                onChange={(event) => {
+                  const documentType = event.currentTarget.value as DocumentType
+                  setDocumentDraft((current) => {
+                    return {
+                      ...current,
+                      documentType,
+                      documentNumber:
+                        documentType === 'EP' ? '' : current.documentNumber,
+                      minuteNumber: '',
+                      hasMinute: documentType === 'EP' ? null : false,
+                      actCode: '',
+                    }
                   })
-                }
+                }}
               >
                 {Object.entries(documentTypeNames).map(([type, label]) => (
                   <option value={type} key={type}>{type} — {label}</option>
@@ -650,33 +963,109 @@ function App() {
               </select>
             </div>
             <div className="form-field">
-              <label htmlFor="documentNumber">N.º de documento <span className="required">*</span></label>
-              <input
-                id="documentNumber"
-                value={documentDraft.documentNumber}
-                onChange={(event) => setDocumentDraft({ ...documentDraft, documentNumber: event.target.value })}
-                placeholder="Ej. 2481"
-                required
-              />
+              <label htmlFor="documentNumber">
+                {documentDraft.documentType === 'EP' ? 'N.º de escritura' : 'N.º de documento'}
+                {documentDraft.documentType !== 'EP' && <span className="required"> *</span>}
+              </label>
+              {documentDraft.documentType === 'EP' ? (
+                <div className="numbering-note">
+                  {editingDocument
+                    ? `Número asignado: ${documentDraft.documentNumber}`
+                    : 'El sistema asignará el número al guardar.'}
+                </div>
+              ) : (
+                <input
+                  id="documentNumber"
+                  value={documentDraft.documentNumber}
+                  onChange={(event) =>
+                    setDocumentDraft({
+                      ...documentDraft,
+                      documentNumber: event.target.value,
+                    })
+                  }
+                  placeholder="Ej. 2481"
+                  required
+                />
+              )}
             </div>
-            <div className="form-field">
-              <label htmlFor="minuteNumber">N.º de minuta <span className="optional">(opcional)</span></label>
-              <input
-                id="minuteNumber"
-                value={documentDraft.minuteNumber}
-                onChange={(event) => setDocumentDraft({ ...documentDraft, minuteNumber: event.target.value })}
-                placeholder="Ej. 1184-2026"
-              />
-            </div>
+            {documentDraft.documentType === 'EP' && (
+              <div className="form-field">
+                <label htmlFor="hasMinute">
+                  ¿Tiene minuta? <span className="required">*</span>
+                </label>
+                <select
+                  id="hasMinute"
+                  value={
+                    documentDraft.hasMinute === null
+                      ? ''
+                      : documentDraft.hasMinute
+                        ? 'yes'
+                        : 'no'
+                  }
+                  disabled={Boolean(editingDocument)}
+                  onChange={(event) =>
+                    setDocumentDraft({
+                      ...documentDraft,
+                      hasMinute: event.target.value === 'yes',
+                    })
+                  }
+                  required
+                >
+                  <option value="" disabled>Selecciona una opción</option>
+                  <option value="yes">Sí</option>
+                  <option value="no">No</option>
+                </select>
+                {documentDraft.hasMinute && (
+                  <small className="field-note">
+                    El correlativo de minuta se asignará al guardar.
+                  </small>
+                )}
+              </div>
+            )}
+            {!editingDocument && (
+              <div className="form-field">
+                <label htmlFor="documentStatus">Estado <span className="required">*</span></label>
+                <select
+                  id="documentStatus"
+                  value={documentDraft.status}
+                  onChange={(event) =>
+                    setDocumentDraft({
+                      ...documentDraft,
+                      status: event.currentTarget.value as DocumentStatus,
+                    })
+                  }
+                  required
+                >
+                  {documentStatuses.map((status) => <option key={status}>{status}</option>)}
+                </select>
+              </div>
+            )}
             <div className="form-field">
               <label htmlFor="act">Acto <span className="required">*</span></label>
-              <input
-                id="act"
-                value={documentDraft.act}
-                onChange={(event) => setDocumentDraft({ ...documentDraft, act: event.target.value })}
-                placeholder="Ej. Compraventa"
-                required
-              />
+              {documentDraft.documentType === 'EP' ? (
+                <ActPicker
+                  value={documentDraft.act}
+                  code={documentDraft.actCode}
+                  acts={notarialActs}
+                  onChange={(act, actCode) =>
+                    setDocumentDraft({ ...documentDraft, act, actCode })
+                  }
+                />
+              ) : (
+                <input
+                  id="act"
+                  value={documentDraft.act}
+                  onChange={(event) =>
+                    setDocumentDraft({
+                      ...documentDraft,
+                      act: event.target.value,
+                      actCode: '',
+                    })
+                  }
+                  placeholder="Ej. Compraventa"
+                  required
+                />
+              )}
             </div>
             <div className="form-field form-full">
               <label htmlFor="buyer">Adquiriente <span className="required">*</span></label>
@@ -742,7 +1131,7 @@ function App() {
             <div className="allocation-preview form-full">
               <div className="allocation-preview-icon"><Stamp size={18} /></div>
               <div>
-                <strong>Fojas que se asignarán</strong>
+                <strong>Vista previa de fojas</strong>
                 {registrationPreview &&
                 registrationPreview.missingFaces === 0 &&
                 registrationPreview.faces.length > 0 ? (
@@ -766,6 +1155,9 @@ function App() {
                       : `No hay suficiente papel ${documentDraft.documentType}. Faltan ${registrationPreview?.missingFaces ?? documentDraft.requestedFaces} caras.`}
                   </span>
                 )}
+                <small className="field-note">
+                  La reserva definitiva ocurre al confirmar. Si otro usuario registra antes, esta vista previa se actualizará.
+                </small>
               </div>
             </div>
             <div className="modal-actions form-full">
@@ -793,7 +1185,11 @@ function App() {
       {confirmationDocument && (
         <Modal
           title={editingDocument ? 'Confirma los cambios' : 'Confirma la escritura'}
-          subtitle="Revisa que los datos estén correctos. El papel se reservará al confirmar."
+          subtitle={
+            confirmationDocument.documentType === 'EP' && !editingDocument
+              ? 'El número EP y las fojas se asignarán al confirmar. La vista previa puede actualizarse si otro usuario confirma antes.'
+              : 'Revisa que los datos estén correctos. El papel se reservará al confirmar.'
+          }
           onClose={() => setConfirmationDocument(null)}
         >
           <div className="review-document">
@@ -802,13 +1198,35 @@ function App() {
                 {confirmationDocument.documentType}
               </span>
               <div>
-                <strong>N.º {confirmationDocument.documentNumber}</strong>
+                <strong>
+                  {confirmationDocument.documentType === 'EP' && !editingDocument
+                    ? 'Número asignado al confirmar'
+                    : `N.º ${confirmationDocument.documentNumber}`}
+                </strong>
                 <span>{documentTypeNames[confirmationDocument.documentType]}</span>
               </div>
             </div>
             <div className="detail-grid review-detail-grid">
-              <DetailItem label="N.º de minuta" value={confirmationDocument.minuteNumber || '—'} />
-              <DetailItem label="Acto" value={confirmationDocument.act} />
+              <DetailItem
+                label="N.º de minuta"
+                value={
+                  confirmationDocument.documentType === 'EP' &&
+                  !editingDocument
+                    ? confirmationDocument.hasMinute
+                      ? 'Se asignará al confirmar'
+                      : 'No tiene minuta'
+                    : confirmationDocument.minuteNumber || '—'
+                }
+              />
+              <DetailItem label="Estado" value={confirmationDocument.status} />
+              <DetailItem
+                label="Acto"
+                value={
+                  confirmationDocument.actCode
+                    ? `${confirmationDocument.actCode} — ${confirmationDocument.act}`
+                    : confirmationDocument.act
+                }
+              />
               <DetailItem label="Adquiriente" value={confirmationDocument.buyer} />
               <DetailItem label="Responsable" value={confirmationDocument.responsible} />
               <DetailItem label="N.º de celular" value={confirmationDocument.phone} />
@@ -821,10 +1239,13 @@ function App() {
             </div>
           </div>
           <div className="review-fojas">
+            <small className="review-fojas-note">
+              Vista previa; las caras y vueltas se reservan al confirmar.
+            </small>
             {confirmationPreview &&
             confirmationPreview.missingFaces === 0 &&
             confirmationPreview.faces.length > 0 ? (
-              <>
+              <div className="review-fojas-range">
                 <div>
                   <span>FOJA INICIAL</span>
                   <strong>{folioLabel(confirmationPreview.faces[0])}</strong>
@@ -836,7 +1257,7 @@ function App() {
                   <strong>{folioLabel(confirmationPreview.faces[confirmationPreview.faces.length - 1])}</strong>
                   <small>Colegio {collegeFolioLabel(confirmationPreview.faces[confirmationPreview.faces.length - 1])}</small>
                 </div>
-              </>
+              </div>
             ) : (
               <span className="preview-shortage">
                 No hay suficiente papel {confirmationDocument.documentType}. Faltan {confirmationPreview?.missingFaces ?? confirmationDocument.requestedFaces} caras.
@@ -868,6 +1289,66 @@ function App() {
             >
               {busy ? 'Guardando…' : editingDocument ? 'Confirmar cambios' : 'Sí, registrar escritura'}
               {!busy && <Check size={16} />}
+            </button>
+          </div>
+        </Modal>
+      )}
+
+      {registrationReceipt && (
+        <Modal
+          title="Registro confirmado"
+          subtitle="Estos son los correlativos y las caras que quedaron efectivamente reservados."
+          onClose={() => setRegistrationReceipt(null)}
+        >
+          <div className="registration-receipt">
+            <div className="detail-grid receipt-detail-grid">
+              <DetailItem
+                label={registrationReceipt.documentType === 'EP' ? 'N.º de escritura' : 'N.º de documento'}
+                value={registrationReceipt.documentNumber}
+              />
+              {registrationReceipt.documentType === 'EP' && (
+                <DetailItem
+                  label="N.º de minuta"
+                  value={registrationReceipt.minuteNumber || 'No tiene minuta'}
+                />
+              )}
+              <DetailItem
+                label="Acto"
+                value={
+                  registrationReceipt.actCode
+                    ? `${registrationReceipt.actCode} — ${registrationReceipt.act}`
+                    : registrationReceipt.act
+                }
+              />
+              <DetailItem label="Estado" value={registrationReceipt.status} />
+              <DetailItem label="Abogado responsable" value={registrationReceipt.responsible} />
+              <DetailItem label="Adquiriente" value={registrationReceipt.buyer} />
+            </div>
+            <section className="receipt-faces">
+              <div className="receipt-faces-heading">
+                <strong>Papel reservado</strong>
+                <span>{registrationReceipt.paperFaces.length} caras</span>
+              </div>
+              <div className="receipt-face-list">
+                {registrationReceipt.paperFaces.map((face) => (
+                  <div className="receipt-face" key={face.id}>
+                    <span>{String(face.order).padStart(2, '0')}</span>
+                    <strong>{formatPaperFace(face)}</strong>
+                    <small>
+                      Colegio {face.collegeNumber} · Privado {formatPrivateNumber(face.privateNumber, face.privateWidth)}
+                    </small>
+                  </div>
+                ))}
+              </div>
+            </section>
+          </div>
+          <div className="modal-actions detail-actions">
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => setRegistrationReceipt(null)}
+            >
+              Listo <Check size={16} />
             </button>
           </div>
         </Modal>
@@ -921,6 +1402,9 @@ function App() {
                 value={completionDraft.status}
                 onChange={(event) => setCompletionDraft({ ...completionDraft, status: event.target.value as DocumentStatus })}
               >
+                {!documentStatuses.some((status) => status === completionDraft.status) && (
+                  <option value={completionDraft.status}>{completionDraft.status}</option>
+                )}
                 {documentStatuses.map((status) => <option key={status}>{status}</option>)}
               </select>
             </div>
@@ -1076,7 +1560,14 @@ function App() {
               <span className={`status-pill status-${statusClass(detailDocument.status)}`}>{detailDocument.status}</span>
             </div>
             <div className="detail-grid">
-              <DetailItem label="Acto" value={detailDocument.act} />
+              <DetailItem
+                label="Acto"
+                value={
+                  detailDocument.actCode
+                    ? `${detailDocument.actCode} — ${detailDocument.act}`
+                    : detailDocument.act
+                }
+              />
               <DetailItem label="N.º de minuta" value={detailDocument.minuteNumber || '—'} />
               <DetailItem label="Responsable" value={detailDocument.responsible} />
               <DetailItem label="Celular" value={detailDocument.phone} />
@@ -1124,12 +1615,90 @@ function App() {
   )
 }
 
+function AccessScreen({ message }: { message: string }) {
+  return (
+    <main className="auth-screen">
+      <section className="auth-card" aria-live="polite">
+        <div className="brand-mark"><Stamp size={21} strokeWidth={2.2} /></div>
+        <div className="eyebrow">NOTARIAFLOW</div>
+        <h1>{message}</h1>
+      </section>
+    </main>
+  )
+}
+
+function SignInScreen({
+  configured,
+  busy,
+  error,
+  onSignIn,
+}: {
+  configured: boolean
+  busy: boolean
+  error: string | null
+  onSignIn: (email: string, password: string) => void
+}) {
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    onSignIn(email.trim(), password)
+  }
+
+  return (
+    <main className="auth-screen">
+      <section className="auth-card">
+        <div className="brand-mark"><Stamp size={21} strokeWidth={2.2} /></div>
+        <div className="eyebrow">GESTIÓN NOTARIAL</div>
+        <h1>Iniciar sesión</h1>
+        <p>Ingresa con la cuenta autorizada para consultar los registros.</p>
+        {!configured ? (
+          <div className="auth-message" role="alert">
+            Configura VITE_SUPABASE_URL y VITE_SUPABASE_ANON_KEY para habilitar el acceso.
+          </div>
+        ) : (
+          <form className="auth-form" onSubmit={submit}>
+            <label>
+              Correo electrónico
+              <input
+                type="email"
+                autoComplete="username"
+                required
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+              />
+            </label>
+            <label>
+              Contraseña
+              <input
+                type="password"
+                autoComplete="current-password"
+                required
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+              />
+            </label>
+            {error && <div className="auth-message" role="alert">{error}</div>}
+            <button type="submit" className="button button-primary" disabled={busy}>
+              {busy ? 'Validando…' : 'Entrar'}
+              {!busy && <ArrowRight size={16} />}
+            </button>
+          </form>
+        )}
+      </section>
+    </main>
+  )
+}
+
 interface DocumentsProps {
   documents: NotarialDocument[]
   totalDocuments: number
   inProgressCount: number
   pendingCount: number
   completedCount: number
+  liquidatedCount: number
+  struckCount: number
   search: string
   typeFilter: 'Todos' | DocumentType
   statusFilter: 'Todos' | DocumentStatus
@@ -1139,6 +1708,12 @@ interface DocumentsProps {
   onStatusFilter: (value: 'Todos' | DocumentStatus) => void
   onNewDocument: () => void
   onOpenDocument: (document: NotarialDocument) => void
+  historyRecords: HistoricalRecord[]
+  historyLoading: boolean
+  historyImporting: boolean
+  historyExporting: boolean
+  onImportHistory: (file: File, section: HistoricalSection) => void
+  onExportHistory: () => void
 }
 
 function DocumentsView({
@@ -1147,6 +1722,8 @@ function DocumentsView({
   inProgressCount,
   pendingCount,
   completedCount,
+  liquidatedCount,
+  struckCount,
   search,
   typeFilter,
   statusFilter,
@@ -1156,12 +1733,20 @@ function DocumentsView({
   onStatusFilter,
   onNewDocument,
   onOpenDocument,
+  historyRecords,
+  historyLoading,
+  historyImporting,
+  historyExporting,
+  onImportHistory,
+  onExportHistory,
 }: DocumentsProps) {
   const counts = [
     { label: 'TOTAL DE ESCRITURAS', value: totalDocuments, icon: FileText, iconClass: 'stat-lavender' },
-    { label: 'EN TRÁMITE', value: inProgressCount, icon: Clock3, iconClass: 'stat-blue' },
-    { label: 'PENDIENTE', value: pendingCount, icon: ClipboardList, iconClass: 'stat-amber' },
-    { label: 'FINALIZADAS', value: completedCount, icon: FileCheck2, iconClass: 'stat-green' },
+    { label: 'ENVIADO', value: inProgressCount, icon: Clock3, iconClass: 'stat-blue' },
+    { label: 'INSCRITO', value: completedCount, icon: FileCheck2, iconClass: 'stat-green' },
+    { label: 'OBSERVADO', value: pendingCount, icon: ClipboardList, iconClass: 'stat-amber' },
+    { label: 'LIQUIDADO', value: liquidatedCount, icon: Check, iconClass: 'stat-green' },
+    { label: 'TACHADO', value: struckCount, icon: X, iconClass: 'stat-slate' },
   ]
 
   return (
@@ -1190,18 +1775,21 @@ function DocumentsView({
         <div className="document-toolbar">
           <div className="toolbar-search"><Search size={17} /><input placeholder="Buscar por N.º, acto, adquiriente o celular..." value={search} onChange={(event) => onSearch(event.target.value)} /></div>
           <div className="filter-control"><Filter size={15} /><select value={typeFilter} onChange={(event) => onTypeFilter(event.target.value as 'Todos' | DocumentType)}><option value="Todos">Todos los tipos</option><option value="EP">EP</option><option value="NC">NC</option><option value="TV">TV</option></select></div>
-          <div className="filter-control"><select value={statusFilter} onChange={(event) => onStatusFilter(event.target.value as 'Todos' | DocumentStatus)}><option value="Todos">Todos los estados</option>{documentStatuses.map((status) => <option key={status}>{status}</option>)}</select><ChevronDown size={14} /></div>
+          <div className="filter-control"><select value={statusFilter} onChange={(event) => onStatusFilter(event.target.value as 'Todos' | DocumentStatus)}><option value="Todos">Todos los estados</option>{documentStatuses.map((status) => <option key={status}>{status}</option>)}{legacyDocumentStatuses.map((status) => <option key={status}>{status}</option>)}</select><ChevronDown size={14} /></div>
         </div>
         {loading ? <div className="loading-state">Cargando escrituras...</div> : (
           <div className="table-scroll">
             <table className="data-table document-list-table">
-              <thead><tr><th>N.º EP / MINUTA</th><th>ACTO</th><th>ADQUIRIENTE</th><th>FOJA INICIAL</th><th>FOJA FINAL</th><th>N.º DE SOLICITUD</th><th>ESTADO</th><th>N.º DE CELULAR</th><th>TICKET DE PAGO (IRPE)</th></tr></thead>
+              <thead><tr><th>N.º EP / MINUTA</th><th>ACTO</th><th>ADQUIRIENTE</th><th>ABOGADO RESPONSABLE</th><th>FOJA INICIAL</th><th>FOJA FINAL</th><th>N.º DE SOLICITUD</th><th>ESTADO</th><th>N.º DE CELULAR</th><th>TICKET DE PAGO (IRPE)</th></tr></thead>
               <tbody>
                 {documents.map((doc) => (
                   <tr key={doc.id} onClick={() => onOpenDocument(doc)} className="clickable-row">
                     <td><div className="document-cell"><span className={`type-badge type-${doc.documentType.toLowerCase()}`}>{doc.documentType}</span><div><strong>{doc.documentNumber}</strong><small>{doc.minuteNumber ? `MIN ${doc.minuteNumber}` : 'Sin minuta'}</small></div></div></td>
-                    <td className="table-plain-cell">{doc.act || '—'}</td>
+                    <td className="table-plain-cell">
+                      {doc.actCode ? `${doc.actCode} — ${doc.act}` : doc.act || '—'}
+                    </td>
                     <td className="buyer-cell">{doc.buyer || '—'}</td>
+                    <td className="table-plain-cell">{doc.responsible || '—'}</td>
                     <td><FolioCell face={doc.paperFaces[0]} /></td>
                     <td><FolioCell face={doc.paperFaces[doc.paperFaces.length - 1]} /></td>
                     <td className="table-plain-cell">{doc.requestNumber || '—'}</td>
@@ -1217,6 +1805,15 @@ function DocumentsView({
         )}
         <div className="table-footer"><span>Documentos: <strong>{documents.length}</strong></span><span>Selecciona una fila para ver o actualizar sus datos.</span></div>
       </section>
+      <HistoricalTable
+        section="documents"
+        records={historyRecords}
+        loading={historyLoading}
+        importing={historyImporting}
+        exporting={historyExporting}
+        onImport={onImportHistory}
+        onExport={onExportHistory}
+      />
     </>
   )
 }
@@ -1235,10 +1832,20 @@ function InventoryView({
   batches,
   loading,
   onAddBatch,
+  historyRecords,
+  historyImporting,
+  historyExporting,
+  onImportHistory,
+  onExportHistory,
 }: {
   batches: PaperBatch[]
   loading: boolean
   onAddBatch: () => void
+  historyRecords: HistoricalRecord[]
+  historyImporting: boolean
+  historyExporting: boolean
+  onImportHistory: (file: File, section: HistoricalSection) => void
+  onExportHistory: () => void
 }) {
   const summaries: { type: DocumentType | null; label: string; color: string }[] = [
     { type: null, label: 'Total general', color: 'summary-indigo' },
@@ -1319,6 +1926,15 @@ function InventoryView({
           </div>
         ) : <div className="empty-state">Todavía no hay lotes. Usa “Registrar lote” para agregar el papel recibido.</div>}
       </section>
+      <HistoricalTable
+        section="paper"
+        records={historyRecords}
+        loading={loading}
+        importing={historyImporting}
+        exporting={historyExporting}
+        onImport={onImportHistory}
+        onExport={onExportHistory}
+      />
     </>
   )
 }

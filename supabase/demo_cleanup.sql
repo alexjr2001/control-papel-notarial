@@ -2,4 +2,6 @@
 truncate table
   public.paper_face_allocations,
   public.notarial_documents,
-  public.paper_batches;
+  public.paper_batches,
+  public.historical_records,
+  public.notarial_number_counters;
